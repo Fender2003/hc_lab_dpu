@@ -1,60 +1,100 @@
 #include "task1.h"
 
+static void release_buffers(struct doca_buf *buf_in, struct doca_buf *buf_out) {
+    doca_error_t err;
+
+    if(buf_in != NULL) {
+        err = doca_buf_dec_refcount(buf_in, NULL);
+        if(err != DOCA_SUCCESS) {
+            LOG("could not release input buffer: %s", doca_error_get_descr(err));
+        }
+    }
+    if(buf_out != NULL) {
+        err = doca_buf_dec_refcount(buf_out, NULL);
+        if(err != DOCA_SUCCESS) {
+            LOG("could not release output buffer: %s", doca_error_get_descr(err));
+        }
+    }
+}
+
+static void stop_context(struct app_state *state, struct doca_ctx *ctx) {
+    doca_error_t err = doca_ctx_stop(ctx);
+
+    if(err != DOCA_SUCCESS && err != DOCA_ERROR_IN_PROGRESS) {
+        LOG("could not stop context: %s", doca_error_get_descr(err));
+        state->done = true;
+    }
+}
+
+static void fail_context(
+    struct app_state *state,
+    struct doca_ctx *ctx,
+    struct doca_buf *buf_in,
+    struct doca_buf *buf_out
+) {
+    state->failed = true;
+    release_buffers(buf_in, buf_out);
+    stop_context(state, ctx);
+}
+
 void compress_state_changed_callback(
     union doca_data user_data,
     struct doca_ctx *ctx,
     enum doca_ctx_states prev_state,
     enum doca_ctx_states next_state
 ) {
-    (void) ctx;
     (void) prev_state;
 
-    if(next_state == DOCA_CTX_STATE_RUNNING) {
-        struct app_state *state = (struct app_state *) user_data.ptr;
-        struct doca_buf *buf_in;
-        struct doca_buf *buf_out;
-        struct doca_compress_task_decompress_deflate *task;
-        union doca_data task_user_data = { .ptr = state };
-        doca_error_t err;
+    struct app_state *state = (struct app_state *) user_data.ptr;
+    if(next_state == DOCA_CTX_STATE_IDLE) {
+        state->done = true;
+        return;
+    }
 
-        err = doca_buf_inventory_buf_get_by_addr(
-            state->inventory, state->mmap_in, state->compressed_data, state->compressed_size, &buf_in
-        );
-        if(err != DOCA_SUCCESS) {
-            LOG("could not create input buffer: %s", doca_error_get_descr(err));
-            doca_ctx_stop(doca_compress_as_ctx(state->compress));
-            return;
-        }
+    if(next_state != DOCA_CTX_STATE_RUNNING)
+    {
+        return;
+    }
 
-        err = doca_buf_inventory_buf_get_by_addr(
-            state->inventory, state->mmap_out, state->decompressed_data, 1024, &buf_out
-        );
-        if(err != DOCA_SUCCESS) {
-            LOG("could not create output buffer: %s", doca_error_get_descr(err));
-            doca_buf_dec_refcount(buf_in, NULL);
-            doca_ctx_stop(doca_compress_as_ctx(state->compress));
-            return;
-        }
+    struct doca_buf *buf_in = NULL;
+    struct doca_buf *buf_out = NULL;
+    struct doca_compress_task_decompress_deflate *task;
+    doca_error_t err;
 
-        err = doca_compress_task_decompress_deflate_alloc_init(
-            state->compress, buf_in, buf_out, task_user_data, &task
-        );
-        if(err != DOCA_SUCCESS) {
-            LOG("could not allocate decompression task: %s", doca_error_get_descr(err));
-            doca_buf_dec_refcount(buf_in, NULL);
-            doca_buf_dec_refcount(buf_out, NULL);
-            doca_ctx_stop(doca_compress_as_ctx(state->compress));
-            return;
-        }
+    err = doca_buf_inventory_buf_get_by_addr(state->inventory, state->mmap_in, state->compressed_data, state->compressed_size, &buf_in);
+    if(err != DOCA_SUCCESS) {
+        LOG("could not create input buffer: %s", doca_error_get_descr(err));
+        fail_context(state, ctx, buf_in, buf_out);
+        return;
+    }
+    err = doca_buf_set_data(buf_in, state->compressed_data, state->compressed_size);
+    if(err != DOCA_SUCCESS) {
+        LOG("could not set input buffer data: %s", doca_error_get_descr(err));
+        fail_context(state, ctx, buf_in, buf_out);
+        return;
+    }
 
-        err = doca_task_submit(doca_compress_task_decompress_deflate_as_task(task));
-        if(err != DOCA_SUCCESS) {
-            LOG("could not submit decompression task: %s", doca_error_get_descr(err));
-            doca_task_free(doca_compress_task_decompress_deflate_as_task(task));
-            doca_buf_dec_refcount(buf_in, NULL);
-            doca_buf_dec_refcount(buf_out, NULL);
-            doca_ctx_stop(doca_compress_as_ctx(state->compress));
-        }
+    err = doca_buf_inventory_buf_get_by_addr(state->inventory, state->mmap_out, state->decompressed_data, state->decompressed_size, &buf_out);
+    if(err != DOCA_SUCCESS) {
+        LOG("could not create output buffer: %s", doca_error_get_descr(err));
+        fail_context(state, ctx, buf_in, buf_out);
+        return;
+    }
+
+    union doca_data task_user_data = { .u64 = 12345 };
+    err = doca_compress_task_decompress_deflate_alloc_init(state->compress, buf_in, buf_out, task_user_data, &task);
+    if(err != DOCA_SUCCESS) {
+        LOG("could not allocate decompression task: %s", doca_error_get_descr(err));
+        fail_context(state, ctx, buf_in, buf_out);
+        return;
+    }
+
+    struct doca_task *base_task = doca_compress_task_decompress_deflate_as_task(task);
+    err = doca_task_submit(base_task);
+    if(err != DOCA_SUCCESS) {
+        LOG("could not submit decompression task: %s", doca_error_get_descr(err));
+        doca_task_free(base_task);
+        fail_context(state, ctx, buf_in, buf_out);
     }
 }
 
@@ -63,31 +103,30 @@ void decompress_completed_callback(
     union doca_data task_user_data,
     union doca_data ctx_user_data
 ) {
-    (void) task_user_data;
-
+    assert(task_user_data.u64 == 12345);
     struct app_state *state = (struct app_state *) ctx_user_data.ptr;
+    struct doca_task *base_task = doca_compress_task_decompress_deflate_as_task(decompress_task);
     struct doca_buf *buf_out = doca_compress_task_decompress_deflate_get_dst(decompress_task);
-    uint8_t *data;
+    void *data;
     size_t data_len;
     doca_error_t err;
 
-    err = doca_buf_get_data(buf_out, (void **) &data);
+    err = doca_buf_get_data(buf_out, &data);
+    if(err == DOCA_SUCCESS) {
+        err = doca_buf_get_data_len(buf_out, &data_len);
+    }
     if(err != DOCA_SUCCESS) {
         LOG("could not get decompressed data: %s", doca_error_get_descr(err));
+        state->failed = true;
     } else {
-        err = doca_buf_get_data_len(buf_out, &data_len);
-        if(err != DOCA_SUCCESS) {
-            LOG("could not get decompressed data length: %s", doca_error_get_descr(err));
-        } else {
-            fwrite(data, 1, data_len, stdout);
-        }
+        fwrite(data, 1, data_len, stdout);
+        fputc('\n', stdout);
     }
 
-    doca_buf_dec_refcount((struct doca_buf *) doca_compress_task_decompress_deflate_get_src(decompress_task), NULL);
-    doca_buf_dec_refcount(buf_out, NULL);
-    doca_task_free(doca_compress_task_decompress_deflate_as_task(decompress_task));
-    state->done = true;
-    doca_ctx_stop(doca_compress_as_ctx(state->compress));
+    struct doca_buf *buf_in = (struct doca_buf *) doca_compress_task_decompress_deflate_get_src(decompress_task);
+    doca_task_free(base_task);
+    release_buffers(buf_in, buf_out);
+    stop_context(state, doca_compress_as_ctx(state->compress));
 }
 
 void decompress_error_callback(
@@ -101,25 +140,21 @@ void decompress_error_callback(
     struct doca_task *base_task = doca_compress_task_decompress_deflate_as_task(decompress_task);
     doca_error_t status = doca_task_get_status(base_task);
 
-    LOG("Compression task failed: %s", doca_error_get_descr(status));
+    LOG("Decompression task failed: %s", doca_error_get_descr(status));
 
-    // Cleanup
     struct doca_buf const *buf_in = doca_compress_task_decompress_deflate_get_src(decompress_task);
     struct doca_buf *buf_out = doca_compress_task_decompress_deflate_get_dst(decompress_task);
-    doca_buf_dec_refcount((struct doca_buf*) buf_in, NULL);
-    doca_buf_dec_refcount(buf_out, NULL);
     doca_task_free(base_task);
-    state->done = true;
-    doca_ctx_stop(doca_compress_as_ctx(state->compress));
+    fail_context(state, doca_compress_as_ctx(state->compress), (struct doca_buf *) buf_in, buf_out);
 }
 
 int main(void) {
     struct doca_log_backend *sdk_log;
-    int epoll_fd;
+    int exit_code = 1;
 
     doca_log_backend_create_standard();
     doca_log_backend_create_with_file_sdk(stderr, &sdk_log);
-    doca_log_backend_set_sdk_level(sdk_log, DOCA_LOG_LEVEL_WARNING);
+    doca_log_backend_set_sdk_level(sdk_log, DOCA_LOG_LEVEL_DEBUG);
 
     _Alignas(64) uint8_t compressed_data[] = {
         0x05, 0x40, 0x67, 0x15, 0x80, 0x20, 0x10, 0xfe, 0x4f, 0x8a, 0x2f, 0x81, 0x69, 0x2c, 0xe0, 0x38,
@@ -127,19 +162,14 @@ int main(void) {
         0x17, 0x6c, 0x0f, 0xa9, 0x82, 0x07, 0x15, 0x34, 0x4d, 0xf0, 0xd7, 0xb7, 0xf1, 0xb2, 0x3a, 0xc4,
         0x0f
     };
-    _Alignas(64) uint8_t decompressed_data[1024];
+    _Alignas(64) uint8_t decompressed_data[1024] = {0};
     doca_error_t err;
 
-    epoll_fd = epoll_create1(EPOLL_CLOEXEC);
-    if(epoll_fd == -1) {
-        LOG("could not create epoll file descriptor: %s", strerror(errno));
+    struct doca_pe *engine;
+    err = doca_pe_create(&engine);
+    if(err != DOCA_SUCCESS) {
+        LOG("could not obtain progress engine: %s", doca_error_get_descr(err));
         goto end;
-    }
-
-    struct doca_pe *engine = open_progress_engine(epoll_fd);
-    if(engine == NULL) {
-        LOG("could not obtain progress engine");
-        goto cleanup_epoll;
     }
 
     struct doca_dev *compress_dev = open_compress_device();
@@ -174,12 +204,15 @@ int main(void) {
     }
 
     struct app_state state = {
+        // TODO: Initialize application state to be handed from callback to callback
         .inventory = inv,
         .mmap_in = mmap_in,
         .mmap_out = mmap_out,
         .compressed_data = compressed_data,
         .compressed_size = sizeof compressed_data,
         .decompressed_data = decompressed_data,
+        .decompressed_size = sizeof decompressed_data,
+        .failed = false,
         .done = false
     };
 
@@ -190,27 +223,13 @@ int main(void) {
     }
 
     while(!state.done) {
-        struct epoll_event event;
-
-        err = doca_pe_request_notification(engine);
-        if(err != DOCA_SUCCESS) {
-            LOG("could not request progress notification: %s", doca_error_get_descr(err));
-            break;
-        }
-
-        if(epoll_wait(epoll_fd, &event, 1, -1) == -1) {
-            LOG("epoll_wait failed: %s", strerror(errno));
-            break;
-        }
-
-        doca_pe_clear_notification(engine, 0);
         while(doca_pe_progress(engine) > 0) {
         }
     }
 
+    exit_code = state.failed ? 1 : 0;
     doca_compress_destroy(compress);
 cleanup_inv:
-    doca_buf_inventory_stop(inv);
     doca_buf_inventory_destroy(inv);
 cleanup_mmap_out:
     doca_mmap_destroy(mmap_out);
@@ -220,7 +239,6 @@ cleanup_dev:
     doca_dev_close(compress_dev);
 cleanup_pe:
     doca_pe_destroy(engine);
-cleanup_epoll:
-    close(epoll_fd);
 end:
+    return exit_code;
 }

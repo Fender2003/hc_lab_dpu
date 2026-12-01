@@ -27,6 +27,8 @@ struct app_state {
     uint8_t *compressed_data;
     size_t compressed_size;
     uint8_t *decompressed_data;
+    size_t decompressed_size;
+    bool failed;
     bool done;
 };
 
