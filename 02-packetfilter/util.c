@@ -141,14 +141,6 @@ bool init_flow_library(void) {
         goto failure_cleanup;
     }
 
-
-    err = doca_flow_cfg_set_nr_counters(flow_lib, 1 << 19);
-    if(err != DOCA_SUCCESS) {
-        LOG("Failed to set counters: %s", doca_error_get_descr(err));
-        goto failure_cleanup;
-    }
-
-
     err = doca_flow_init(flow_lib);
     if(err != DOCA_SUCCESS) {
         LOG("Failed to init flow library: %s", doca_error_get_descr(err));
@@ -215,7 +207,7 @@ static void eth_rxq_state_changed_callback(
         err = doca_eth_rxq_apply_queue_id(state->rss, RSS_QUEUE_ID);
         if(err != DOCA_SUCCESS) {
             LOG("Failed to apply queue id: %s", doca_error_get_descr(err));
-            doca_ctx_stop(doca_eth_rxq_as_doca_ctx(state->rss));
+            doca_ctx_stop(doca_eth_rxq_as_ctx(state->rss));
         }
     }
 }
@@ -226,7 +218,7 @@ struct doca_eth_rxq *open_eth_rxq_context(
     struct doca_mmap *packet_mmap,
     size_t packet_buffer_size,
     struct app_state *state,
-    doca_eth_rxq_event_managed_recv_handler_cb_t recv_handler
+    doca_eth_rxq_event_managed_mempool_recv_handler_cb_t recv_handler
 ) {
     struct doca_eth_rxq *eth_rxq = NULL;
     doca_error_t err;
@@ -245,20 +237,20 @@ struct doca_eth_rxq *open_eth_rxq_context(
         goto cleanup_error;
     }
 
-    err = doca_eth_rxq_set_pkt_buf(eth_rxq, packet_mmap, 0, packet_buffer_size);
+    err = doca_eth_rxq_set_packet_buf(eth_rxq, packet_mmap, 0, packet_buffer_size);
     if(err != DOCA_SUCCESS) {
         LOG("Failed to attach packet buffer: %s", doca_error_get_descr(err));
         goto cleanup_error;
     }
 
     union doca_data event_user_data = { .ptr = state };
-    err = doca_eth_rxq_event_managed_recv_register(eth_rxq, event_user_data, recv_handler, recv_handler);
+    err = doca_eth_rxq_event_managed_mempool_recv_register(eth_rxq, event_user_data, recv_handler, recv_handler);
     if(err != DOCA_SUCCESS) {
         LOG("Failed to configure recv callback function: %s", doca_error_get_descr(err));
         goto cleanup_error;
     }
 
-    struct doca_ctx *base_ctx = doca_eth_rxq_as_doca_ctx(eth_rxq);
+    struct doca_ctx *base_ctx = doca_eth_rxq_as_ctx(eth_rxq);
     err = doca_ctx_set_user_data(base_ctx, event_user_data);
     if(err != DOCA_SUCCESS) {
         LOG("Failed to attach app state: %s", doca_error_get_descr(err));

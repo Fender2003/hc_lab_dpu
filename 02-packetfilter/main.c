@@ -1,18 +1,80 @@
 #include "eth_frame.h"
 #include "task2.h"
 
-void eth_rxq_managed_recv_callback(
-    struct doca_eth_rxq_event_managed_recv *event,
+void eth_rxq_managed_mempool_recv_callback(
+    struct doca_eth_rxq_event_managed_mempool_recv *event,
     struct doca_buf *pkt,
     union doca_data user_data
 ) {
-    // TODO: Process received packet.
+    (void) event;
+    struct app_state *state = user_data.ptr;
+    struct eth_frame *frame;
+
+    if(doca_buf_get_data(pkt, (void **) &frame) == DOCA_SUCCESS) {
+        struct udp_segment *udp = &frame->packet.segment;
+
+        // only print the packet we are waiting for, skip the other one until its turn
+        if(udp->data[0] == state->next) {
+            printf("%.*s\n", be16toh(udp->length) - 9, (char *) udp->data + 1);
+            state->next++;
+        }
+    }
+    doca_buf_dec_refcount(pkt, NULL);
+
+    if(state->next == 2 && !state->ingress_stopped) {
+        // port has to be stopped before the rxq, otherwise the rxq does not stop
+        doca_flow_port_stop(state->ingress);
+        state->ingress_stopped = true;
+        doca_ctx_stop(doca_eth_rxq_as_ctx(state->rss));
+    }
 }
 
 struct doca_flow_pipe *setup_splitter_pipe(struct doca_flow_port *ingress) {
-    // TODO: Create pipe to filter for payload packets. Direct payload packets to RSS and
-    //       other packets to the OS kernel.
-    return NULL;
+    doca_error_t err;
+
+    struct doca_flow_match udp_match = {};
+    udp_match.parser_meta.outer_l3_type = DOCA_FLOW_L3_META_IPV4;
+    udp_match.parser_meta.outer_l4_type = DOCA_FLOW_L4_META_UDP;
+    udp_match.outer.l4_type_ext = DOCA_FLOW_L4_TYPE_EXT_UDP;
+    udp_match.outer.udp.l4_port.dst_port = htobe16(12345);
+
+    uint16_t queues[] = { RSS_QUEUE_ID };
+    struct doca_flow_fwd fwd_rss = {
+        .type = DOCA_FLOW_FWD_RSS,
+        .rss_type = DOCA_FLOW_RESOURCE_TYPE_NON_SHARED,
+        .rss = {
+            .queues_array = queues,
+            .nr_queues = 1,
+            .rss_hash_func = DOCA_FLOW_RSS_HASH_FUNCTION_TOEPLITZ
+        }
+    };
+
+    struct doca_flow_target *kernel;
+    err = doca_flow_get_target(DOCA_FLOW_TARGET_KERNEL, &kernel);
+    if(err != DOCA_SUCCESS) {
+        LOG("Failed to get kernel target: %s", doca_error_get_descr(err));
+        return NULL;
+    }
+
+    struct doca_flow_fwd fwd_kernel = {
+        .type = DOCA_FLOW_FWD_TARGET,
+        .target = kernel
+    };
+
+    struct doca_flow_pipe *pipe = create_basic_pipe(ingress, "SPLITTER_PIPE", false, &udp_match, NULL, &fwd_rss, &fwd_kernel);
+    if(pipe == NULL) {
+        LOG("Failed to create splitter pipe");
+        return NULL;
+    }
+
+    err = doca_flow_pipe_basic_add_entry(PIPE_QUEUE_ID, pipe, &udp_match, 0, NULL, NULL, &fwd_rss, 0, NULL, NULL);
+    if(err != DOCA_SUCCESS) {
+        LOG("Failed to create splitter pipe entry: %s", doca_error_get_descr(err));
+        doca_flow_pipe_destroy(pipe);
+        return NULL;
+    }
+
+    return pipe;
 }
 
 struct doca_flow_pipe *setup_root_pipe(struct doca_flow_port *ingress, struct doca_flow_pipe *filter_pipe) {
@@ -93,10 +155,9 @@ int main(void) {
 
     struct app_state app_state = {
         .rss = NULL,
-        // TODO: Extend as necessary
     };
 
-    struct doca_eth_rxq *rss = open_eth_rxq_context(eth_dev, engine, packet_mmap, packet_buffer_size, &app_state, eth_rxq_managed_recv_callback);
+    struct doca_eth_rxq *rss = open_eth_rxq_context(eth_dev, engine, packet_mmap, packet_buffer_size, &app_state, eth_rxq_managed_mempool_recv_callback);
     if(rss == NULL) {
         LOG("could not obtain RSS context");
         goto cleanup_mmap;
@@ -139,7 +200,7 @@ int main(void) {
     for(;;) {
         enum doca_ctx_states ctx_state;
 
-        err = doca_ctx_get_state(doca_eth_rxq_as_doca_ctx(rss), &ctx_state);
+        err = doca_ctx_get_state(doca_eth_rxq_as_ctx(rss), &ctx_state);
         if(err != DOCA_SUCCESS) {
             LOG("could not obtain context state: %s\n", doca_error_get_descr(err));
             break;
@@ -165,9 +226,9 @@ int main(void) {
     }
 
 cleanup_ingress:
-// TODO: Clean up ingress port if necessary. How do you know if it's necessary here?
-//       Hint: You can extend the app_state to communicate what has happened elsewhere.
-    doca_flow_port_stop(ingress);
+    if(!app_state.ingress_stopped) {
+        doca_flow_port_stop(ingress);
+    }
 cleanup_flow:
     doca_flow_destroy();
 cleanup_rss:

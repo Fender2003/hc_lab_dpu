@@ -33,7 +33,8 @@ struct app_state {
     struct doca_eth_rxq *rss;
     struct doca_flow_port *ingress;
 
-    // TODO: Extend as necessary
+    uint8_t next;          // counter of the payload packet we wait for
+    bool ingress_stopped;
 };
 
 struct doca_dev *open_device(char const *ibdev_name);
@@ -48,7 +49,7 @@ struct doca_eth_rxq *open_eth_rxq_context(
     struct doca_mmap *packet_mmap,
     size_t packet_buffer_size,
     struct app_state *state,
-    doca_eth_rxq_event_managed_recv_handler_cb_t recv_handler
+    doca_eth_rxq_event_managed_mempool_recv_handler_cb_t recv_handler
 );
 
 struct doca_flow_pipe *create_basic_pipe(
